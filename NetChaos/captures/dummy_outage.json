@@ -1,0 +1,7 @@
+{
+  "fault_start": 10.0,
+  "fault_end": 20.0,
+  "drop_rate": 0.2,
+  "delay_ms": 100.0,
+  "jitter_ms": 30.0
+}
