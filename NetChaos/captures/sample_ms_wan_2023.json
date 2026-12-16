@@ -1,0 +1,11 @@
+{
+  "mode": "ms_wan_2023",
+  "duration_sec": 30,
+  "fault_start": 9.0,
+  "fault_end": 22.0,
+  "drop_rate": 0.4,
+  "delay_ms": 160.0,
+  "jitter_ms": 65.0,
+  "icmp_rate": 0.35,
+  "pps_rate": 45
+}

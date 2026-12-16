@@ -1,0 +1,13 @@
+{
+  "mode": "custom",
+  "duration_sec": 25,
+  "fault_start": 8.0,
+  "fault_end": 19.0,
+  "drop_rate": 0.484,
+  "delay_ms": 299.0,
+  "jitter_ms": 90.0,
+  "icmp_rate": 0.44,
+  "pps_rate": 40,
+  "num_nodes": 10,
+  "server_action": "overload"
+}

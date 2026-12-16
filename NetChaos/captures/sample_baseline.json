@@ -1,0 +1,11 @@
+{
+  "mode": "baseline",
+  "duration_sec": 20,
+  "fault_start": null,
+  "fault_end": null,
+  "drop_rate": 0.0,
+  "delay_ms": 0.0,
+  "jitter_ms": 0.0,
+  "icmp_rate": 0.0,
+  "pps_rate": 40
+}

@@ -6,20 +6,26 @@
 # network health metrics for every time bucket (default 1 second):
 #   throughput_kbps  -> how much data actually got delivered (acknowledged)
 #   rtt_ms           -> average round trip time of packets in that second
+#   jitter_ms        -> average consecutive RTT variation (|rtt_i - rtt_{i-1}|)
 #   retransmissions  -> data packets sent again (same seq number seen before)
 #   dup_acks         -> receiver repeating the same ACK number (something is missing)
 #   icmp_errors      -> ICMP Destination Unreachable messages
+#   udp_packets      -> UDP probe packets observed in that second
 #   diagnosis        -> what went wrong in that second, in words
 #   phase            -> baseline / failure / recovery (only if the .json timeline exists)
 #
-# Main function for app.py:
+# Main functions for app.py:
 #   analyze(pcap_path, bucket_size=1) -> pandas DataFrame
+#   inspect_packets(pcap_path, limit=150) -> list of packet summaries (PyShark with Scapy fallback)
 
-import sys
-import os
+import asyncio
 import json
+import os
+import shutil
+import sys
+
 import pandas as pd
-from scapy.all import rdpcap, IP, TCP, ICMP
+from scapy.all import ICMP, IP, TCP, UDP, rdpcap
 
 
 def find_client(packets):
@@ -37,10 +43,17 @@ def find_client(packets):
 
 
 def analyze(pcap_path, bucket_size=1):
-    packets = rdpcap(pcap_path)
+    # fallback to empty df if capture is missing, empty, or unreadable
+    if not pcap_path or not os.path.exists(pcap_path) or os.path.getsize(pcap_path) == 0:
+        return pd.DataFrame()
+    try:
+        packets = rdpcap(pcap_path)
+    except Exception:
+        return pd.DataFrame()
     if len(packets) == 0:
         return pd.DataFrame()
 
+    bucket_size = max(1, int(bucket_size))
     start = float(packets[0].time)
     client = find_client(packets)
 
@@ -50,6 +63,7 @@ def analyze(pcap_path, bucket_size=1):
     send_time = {}       # end of segment (seq+len) -> time it was sent
     last_ack = None      # last ACK number from the receiver
     highest_ack = None   # highest ACK number so far (to measure delivered bytes)
+    prev_rtt = None      # previous RTT sample for consecutive jitter delta
 
     for p in packets:
         t = float(p.time) - start
@@ -59,6 +73,10 @@ def analyze(pcap_path, bucket_size=1):
         if p.haslayer(ICMP):
             if p[ICMP].type == 3:   # destination unreachable
                 events.append({"t": t, "kind": "icmp"})
+            continue
+
+        if p.haslayer(UDP) and p.haslayer(IP):
+            events.append({"t": t, "kind": "udp"})
             continue
 
         if not p.haslayer(TCP) or not p.haslayer(IP):
@@ -78,6 +96,10 @@ def analyze(pcap_path, bucket_size=1):
                     seen_seqs.add(tcp.seq)
                     send_time[tcp.seq + data_len] = (t, tcp.seq)
         else:
+            # seed baseline ack from SYN-ACK so the very first data segment counts toward throughput
+            if "S" in flags and "A" in flags and highest_ack is None:
+                highest_ack = tcp.ack
+                continue
             # server -> client, we only care about ACKs
             if "A" not in flags or "S" in flags or "F" in flags:
                 continue
@@ -100,7 +122,11 @@ def analyze(pcap_path, bucket_size=1):
                 if ack in send_time:
                     sent_t, seg_seq = send_time.pop(ack)
                     if seg_seq not in retx_seqs:
-                        events.append({"t": t, "kind": "rtt", "value": (t - sent_t) * 1000})
+                        rtt_val = (t - sent_t) * 1000.0
+                        events.append({"t": t, "kind": "rtt", "value": rtt_val})
+                        if prev_rtt is not None:
+                            events.append({"t": t, "kind": "jitter", "value": abs(rtt_val - prev_rtt)})
+                        prev_rtt = rtt_val
 
     df = pd.DataFrame(events)
     if df.empty:
@@ -116,13 +142,22 @@ def analyze(pcap_path, bucket_size=1):
         part = df[df["bucket"] == b]
         bytes_done = part[part["kind"] == "bytes"]["value"].sum()
         rtts = part[part["kind"] == "rtt"]["value"]
+        jits = part[part["kind"] == "jitter"]["value"]
+        if len(jits) > 0:
+            jitter_val = float(jits.mean())
+        elif len(rtts) > 0:
+            jitter_val = 0.0
+        else:
+            jitter_val = None
         rows.append({
             "time": b * bucket_size,
             "throughput_kbps": bytes_done * 8 / 1000 / bucket_size,
             "rtt_ms": rtts.mean() if len(rtts) > 0 else None,
+            "jitter_ms": jitter_val,
             "retransmissions": int((part["kind"] == "retx").sum()),
             "dup_acks": int((part["kind"] == "dupack").sum()),
             "icmp_errors": int((part["kind"] == "icmp").sum()),
+            "udp_packets": int((part["kind"] == "udp").sum()),
         })
 
     # the last bucket is usually cut in the middle (capture stopped),
@@ -134,27 +169,35 @@ def analyze(pcap_path, bucket_size=1):
     result = pd.DataFrame(rows)
     result["throughput_kbps"] = result["throughput_kbps"].round(1)
     result["rtt_ms"] = pd.to_numeric(result["rtt_ms"]).round(1)
+    result["jitter_ms"] = pd.to_numeric(result["jitter_ms"]).round(1)
 
     # if the generator saved a timeline json next to the pcap, add the phase
     json_path = os.path.splitext(pcap_path)[0] + ".json"
     if os.path.exists(json_path):
-        with open(json_path) as f:
-            info = json.load(f)
-        phases = []
-        for t in result["time"]:
-            if t < info["fault_start"]:
-                phases.append("baseline")
-            elif t < info["fault_end"]:
-                phases.append("failure")
-            else:
-                phases.append("recovery")
-        result["phase"] = phases
+        try:
+            with open(json_path, encoding="utf-8") as f:
+                info = json.load(f)
+            f_start = info.get("fault_start")
+            f_end = info.get("fault_end")
+            phases = []
+            for t in result["time"]:
+                if f_start is None or f_end is None or t < f_start:
+                    phases.append("baseline")
+                elif t < f_end:
+                    phases.append("failure")
+                else:
+                    phases.append("recovery")
+            result["phase"] = phases
+        except Exception:
+            pass
 
     result["diagnosis"] = diagnose(result)
     return result
 
 
 def diagnose(df):
+    if df.empty:
+        return []
     # Looks at the numbers of every second and says in words what went wrong.
     # First we need to know what "normal" looks like for this network:
     # if we know the baseline phase we use it, otherwise the first quarter of the capture
@@ -198,16 +241,154 @@ def diagnose(df):
 
 
 def summary(df):
-    # average of each metric per phase, nice for the slides
-    if "phase" not in df.columns:
+    # average of each metric per phase, nice for comparison tables
+    if "phase" not in df.columns or df.empty:
         return None
-    return df.groupby("phase", sort=False)[["throughput_kbps", "rtt_ms", "retransmissions", "dup_acks", "icmp_errors"]].mean().round(1)
+    cols = [
+        c
+        for c in ("throughput_kbps", "rtt_ms", "jitter_ms", "retransmissions", "dup_acks", "icmp_errors")
+        if c in df.columns
+    ]
+    return df.groupby("phase", sort=False)[cols].mean().round(1)
+
+
+def _find_tshark():
+    path = shutil.which("tshark")
+    if path:
+        return path
+    win_default = r"C:\Program Files\Wireshark\tshark.exe"
+    return win_default if os.path.exists(win_default) else None
+
+
+def inspect_packets(pcap_path, limit=150, display_filter=None):
+    """Return dissected packet rows using PyShark (tshark) when available, else Scapy."""
+    if not pcap_path or not os.path.exists(pcap_path) or os.path.getsize(pcap_path) == 0:
+        return pd.DataFrame(), "none"
+
+    tshark_path = _find_tshark()
+    if tshark_path:
+        try:
+            import pyshark
+
+            # Streamlit runs callbacks on worker threads without a default asyncio event loop
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            kwargs = {
+                "tshark_path": tshark_path,
+                "only_summaries": False,
+                "keep_packets": False,
+                "eventloop": loop,
+            }
+            if display_filter:
+                kwargs["display_filter"] = display_filter
+            else:
+                kwargs["custom_parameters"] = ["-c", str(limit)]
+
+            cap = pyshark.FileCapture(pcap_path, **kwargs)
+            rows = []
+            start_ts = None
+            try:
+                for idx, pkt in enumerate(cap):
+                    if idx >= limit:
+                        break
+                    ts_val = float(getattr(pkt, "sniff_timestamp", 0.0) or 0.0)
+                    if start_ts is None:
+                        start_ts = ts_val
+                    rel_t = float(getattr(pkt.frame_info, "time_relative", ts_val - start_ts)) if hasattr(pkt, "frame_info") else (ts_val - start_ts)
+
+                    src = pkt.ip.src if hasattr(pkt, "ip") else "-"
+                    dst = pkt.ip.dst if hasattr(pkt, "ip") else "-"
+                    proto = getattr(pkt, "highest_layer", "FRAME")
+
+                    if hasattr(pkt, "icmp"):
+                        proto = "ICMP"
+                        icmp_type = getattr(pkt.icmp, "type", "?")
+                        icmp_code = getattr(pkt.icmp, "code", "?")
+                        info = f"Type {icmp_type} Code {icmp_code} (Destination Unreachable)" if str(icmp_type) == "3" else f"ICMP Type {icmp_type} Code {icmp_code}"
+                    elif hasattr(pkt, "dns"):
+                        proto = "DNS"
+                        qname = getattr(pkt.dns, "qry_name", "")
+                        info = f"Query {qname}" if qname else "DNS packet"
+                    elif hasattr(pkt, "tcp"):
+                        proto = "TCP"
+                        sport = getattr(pkt.tcp, "srcport", "?")
+                        dport = getattr(pkt.tcp, "dstport", "?")
+                        seq = getattr(pkt.tcp, "seq", "?")
+                        ack = getattr(pkt.tcp, "ack", "?")
+                        tlen = getattr(pkt.tcp, "len", "0")
+                        tags = []
+                        if hasattr(pkt.tcp, "analysis_retransmission"):
+                            tags.append("Retransmission")
+                        if hasattr(pkt.tcp, "analysis_duplicate_ack"):
+                            tags.append("Dup ACK")
+                        tag_str = f" [{', '.join(tags)}]" if tags else ""
+                        info = f"{sport} -> {dport} Seq={seq} Ack={ack} Len={tlen}{tag_str}"
+                    elif hasattr(pkt, "udp"):
+                        proto = "UDP"
+                        sport = getattr(pkt.udp, "srcport", "?")
+                        dport = getattr(pkt.udp, "dstport", "?")
+                        info = f"{sport} -> {dport}"
+                    else:
+                        info = proto
+
+                    rows.append({
+                        "No": str(getattr(pkt, "number", idx + 1)),
+                        "Time (s)": f"{rel_t:.4f}",
+                        "Source": src,
+                        "Destination": dst,
+                        "Protocol": proto,
+                        "Length": str(getattr(pkt, "length", "")),
+                        "Info": info,
+                    })
+            finally:
+                cap.close()
+                loop.close()
+            if rows or display_filter:
+                return pd.DataFrame(rows), "pyshark"
+        except Exception:
+            pass
+
+    # Clean fallback to Scapy packet inspection if pyshark/tshark isn't available
+    try:
+        packets = rdpcap(pcap_path, count=limit)
+    except Exception:
+        return pd.DataFrame(), "none"
+    if not packets:
+        return pd.DataFrame(), "none"
+
+    start = float(packets[0].time)
+    rows = []
+    for idx, p in enumerate(packets, start=1):
+        src = p[IP].src if p.haslayer(IP) else "-"
+        dst = p[IP].dst if p.haslayer(IP) else "-"
+        if p.haslayer(ICMP):
+            proto = "ICMP"
+            info = f"Type {p[ICMP].type} Code {p[ICMP].code}"
+        elif p.haslayer(TCP):
+            proto = "TCP"
+            info = f"{p[TCP].sport} -> {p[TCP].dport} [{p[TCP].flags}] Seq={p[TCP].seq} Ack={p[TCP].ack} Len={len(p[TCP].payload)}"
+        elif p.haslayer(UDP):
+            proto = "UDP"
+            info = f"{p[UDP].sport} -> {p[UDP].dport} Len={len(p[UDP].payload)}"
+        else:
+            proto = p.lastlayer().name
+            info = p.summary()
+        rows.append({
+            "No": str(idx),
+            "Time (s)": f"{float(p.time) - start:.4f}",
+            "Source": src,
+            "Destination": dst,
+            "Protocol": proto,
+            "Length": str(len(p)),
+            "Info": info,
+        })
+    return pd.DataFrame(rows), "scapy"
 
 
 if __name__ == "__main__":
     path = sys.argv[1] if len(sys.argv) > 1 else "captures/dummy_outage.pcap"
     df = analyze(path)
-    pd.set_option("display.width", 120)
+    pd.set_option("display.width", 140)
     print(df.to_string(index=False))
     s = summary(df)
     if s is not None:
