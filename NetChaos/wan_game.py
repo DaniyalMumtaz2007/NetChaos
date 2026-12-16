@@ -3,13 +3,12 @@ import os
 import pandas as pd
 import streamlit as st
 
-from packet_analyzer import analyze
-from traffic_generator import evaluate_wan_hardening, run_simulation
+from packet_analyzer import CAPTURES_DIR, analyze, load_timeline
+from traffic_generator import ensure_sample_captures, evaluate_wan_hardening, run_simulation
 from ui_components import render_wan_map_simulator
 
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CAPTURES_DIR = os.path.join(BASE_DIR, "captures")
 WIRESHARK_IMG = os.path.join(BASE_DIR, "wireshark_notes", "image.png")
 
 # baseline -> outage -> step1_rolled_back -> resolved
@@ -143,6 +142,7 @@ def render_incident_tab() -> None:
 # State helpers
 # ---------------------------------------------------------------------------
 def _init_game_state() -> None:
+    ensure_sample_captures()
     defaults = {
         "wan_game_stage": "baseline",
         "wan_game_feedback": "",
@@ -345,14 +345,13 @@ def render_replay_tab() -> None:
             st.caption("Blue: data. Green: ACK. Amber: delayed. Red: dropped. Click a node for details.")
             broken = stage in ("outage", "step1_rolled_back")
             srv_state = "overload" if broken else "healthy"
+            # Fault window comes from the capture's own timeline, so the map matches the packets shown
+            timeline = dict(load_timeline(game_pcap) or {})
+            timeline["num_nodes"] = 8
+            timeline["server_action"] = srv_state
             render_wan_map_simulator(
                 gdf,
-                timeline={
-                    "fault_start": 6.0 if stage != "baseline" else None,
-                    "fault_end": 15.0 if stage != "baseline" else None,
-                    "num_nodes": 8,
-                    "server_action": srv_state,
-                },
+                timeline=timeline,
                 num_nodes=8,
                 server_action=srv_state,
                 affected_nodes=8 if broken else 0,

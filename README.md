@@ -1,26 +1,26 @@
 # NetChaos
 
-**EE-347 Computer Networks Project** — General-purpose automated network chaos & fault-injection simulator built in Python with **Scapy**, **PyShark**, **Pandas**, and **Streamlit**.
+**EE-347 Computer Networks Project.** A network fault-injection simulator built with **Scapy**, **PyShark**, **Pandas**, **Matplotlib** and **Streamlit**.
 
-NetChaos generates realistic TCP and UDP/DNS traffic across an interactive **3–10 node WAN topology**, lets you manipulate the **Central Server** directly (`healthy`, `overload`, `throttle`, `offline`), injects controlled faults (route blackholes, bufferbloat delay/jitter, ICMP Type 3 storms), analyzes `.pcap` captures into telemetry metrics, and features an interactive **Break, Fix & Harden** mission based on the **January 25, 2023 Microsoft Global WAN Outage**.
+NetChaos generates TCP, UDP/DNS and ICMP traffic across a **3 to 10 node WAN topology**, injects controlled faults (route blackholes, bufferbloat delay and jitter, ICMP Type 3 storms, a misbehaving central server), and analyzes the resulting `.pcap` files into telemetry. Its main scenario is a **replay of the January 25, 2023 Microsoft global WAN outage**: cause it, fix it in the right order, then test whether safeguards would have prevented it.
 
 ## Repository Layout
 
 ```text
 NetChaos/
-├── .streamlit/config.toml            # Forces light high-contrast projector theme
-├── app.py                            # 3-tab Streamlit workbench (Map, MS WAN Game, Compare/Inspect)
-├── ui_components.py                  # Offline HTML5 Canvas/JS N-node WAN map & synchronized charts
-├── wan_game.py                       # Guided tutorial + Break/Fix/Harden 2023 MS WAN game
-├── traffic_generator.py              # Scapy TCP/UDP/ICMP generator, presets & hardening evaluator
-├── packet_analyzer.py                # Scapy + PyShark PCAP analyzer (goodput, RTT, jitter, diagnosis)
-├── make_dummy_capture.py             # Standalone synthetic outage capture script
+├── .streamlit/config.toml            # Light, high-contrast theme for projectors
+├── app.py                            # Streamlit app: 4 tabs (incident, replay, prevent, explore)
+├── wan_game.py                       # "The incident", "Replay it" and "Prevent it" tab content
+├── ui_components.py                  # Offline HTML5 Canvas WAN map and synchronized charts
+├── traffic_generator.py              # Scapy packet generator, presets, sample captures, hardening evaluator
+├── packet_analyzer.py                # PCAP analyzer (goodput, RTT, jitter, diagnosis) and packet inspector
+├── make_dummy_capture.py             # Standalone synthetic outage capture (for testing the analyzer)
 ├── requirements.txt                  # Python dependencies
-├── captures/                         # Generated .pcap captures and .json timelines
-├── wireshark_notes/                  # Wireshark verification screenshot (image.png)
+├── captures/                         # Generated .pcap files and their .json timelines
+├── wireshark_notes/image.png         # Wireshark screenshot shown in the Replay tab (optional)
 └── docs/
-    ├── guide_for_students.md         # Plain-English codebase guide & 2-minute demo script
-    └── microsoft_wan_2023_notes.md   # Jan 2023 MS WAN case study, safeguards & Wireshark filters
+    ├── guide_for_students.md         # Plain-English codebase guide and demo script
+    └── microsoft_wan_2023_notes.md   # 2023 case study, safeguards and Wireshark filters
 ```
 
 ## Quick Start
@@ -31,28 +31,43 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
+Requires Streamlit 1.50 or newer. On first launch the app creates two reference captures in `captures/` (`sample_baseline.pcap` and `sample_ms_wan_2023.pcap`), so no setup step is needed.
+
+**Optional:** install [Wireshark](https://www.wireshark.org/) so that `tshark` is on your PATH. The Packet inspector then uses PyShark for full Wireshark dissection. Without it, the inspector falls back to Scapy and supports the same filters.
+
 ## What Each Tab Does
 
-1. **WAN Simulator & Map**
-   - Pick any preset (`Custom Fault Injection`, `Baseline`, `Preset: 2023 Microsoft Global WAN Outage`, `Route Blackhole`, `Bufferbloat`, `ICMP Storm`), choose **3–10 WAN PoP Nodes**, and apply **Central Server Actions** (`Healthy`, `Overload`, `Throttle`, `Offline`).
-   - Watch animated packet flow on the schematic world WAN map (click any node or the Central Server to inspect it) and hover across synchronized charts (`Goodput`, `RTT & Jitter`, `Retransmissions / DupACK / ICMP`).
-2. **MS WAN 2023: Break, Fix & Harden**
-   - Toggle **Enable Guided Tutorial** for a step-by-step walkthrough.
-   - Trigger the Jan 25, 2023 outage, learn why rebooting app servers fails while rolling back the router command + restoring IGP/BGP succeeds, and stress-test whether safeguards (Canary Scope, IGP Purge Cap, BGP Graceful Restart, Backup Headroom, Auto-Rollback) would have prevented the global outage using real generated PCAP metrics.
-3. **Compare & Deep Inspect**
-   - Compare any two captures side-by-side (`sample_baseline.pcap` vs. any fault run).
-   - Inspect individual packets via **PyShark (`tshark`)** with built-in Wireshark display filters (`icmp.type == 3`, `tcp.analysis.retransmission`, etc.).
+1. **The incident.** What happened on January 25, 2023, the timeline, why one command reached every router, what went wrong in the process, key terms, and sources.
+2. **Replay it.** A guided game. Pick a response and press **Apply**:
+   - *Push the global WAN config update* causes the outage.
+   - *Reboot application servers* and *Disable TCP retransmissions* do nothing useful, because the problem is inside the WAN.
+   - *Halt and roll back the bad config*, then *Restore IGP and re-advertise BGP*, fixes it in the right order.
 
-## CLI Usage
+   Tick **Show hints** for step-by-step guidance. The animated map shows packets flowing between the PoP nodes and the central server; click any node to inspect it.
+3. **Prevent it.** Set five safeguards (canary rollout scope, routing reset limit, BGP graceful restart, backup path headroom, auto-rollback) and press **Replay the 2023 change**. **Use 2023 settings** and **Use hardened settings** load the vulnerable and hardened presets. The result is a verdict plus metrics from a generated PCAP.
+4. **Explore.** Three sub-tabs:
+   - **Custom simulation:** pick a scenario (`Custom Fault Injection`, `Baseline`, `2023 Microsoft Global WAN Outage`, `Route Blackhole`, `Bufferbloat`, `ICMP Unreachable Storm`), press **Run simulation**, and open **Customize** to change node count (3 to 10), the central server's behavior during the fault (`Healthy`, `Overload`, `Throttle`, `Offline`), drop rate, delay, jitter and fault window. Results include the WAN map and three synchronized charts (goodput, latency, loss and control signals).
+   - **Compare captures:** put a baseline capture next to any fault capture.
+   - **Packet inspector:** view individual packets with Wireshark-style filters (`icmp.type == 3`, `tcp.analysis.retransmission`, and so on).
 
-Generate the default capture:
+## Command-Line Usage
+
+Generate the sample captures and a default capture (`captures/netchaos_capture.pcap`):
 ```bash
-cd NetChaos
 python traffic_generator.py
 ```
 
-Analyze any capture in the terminal:
+Analyze any capture in the terminal (also writes `<name>_metrics.csv`):
 ```bash
-cd NetChaos
-python packet_analyzer.py captures/dummy_outage.pcap
+python packet_analyzer.py captures/sample_ms_wan_2023.pcap
 ```
+
+Build the small synthetic capture used for testing the analyzer (`captures/dummy_outage.pcap`):
+```bash
+python make_dummy_capture.py
+```
+
+## Notes
+
+- The simulation is a simplified model. Microsoft has not published packet captures, so the graphs are illustrative. The mechanism follows Microsoft's post-incident report: routers recompute their adjacency and forwarding tables, and drop traffic while they do.
+- The generator is offline by default. Its optional *Replay live on the network* switch calls Scapy's `sendp`, which needs administrator rights and should only be used on a network you own.

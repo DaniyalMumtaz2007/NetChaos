@@ -14,6 +14,10 @@ from scapy.sendrecv import sendp
 from scapy.utils import PcapWriter
 
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CAPTURES_DIR = os.path.join(BASE_DIR, "captures")
+DEFAULT_PCAP = os.path.join(CAPTURES_DIR, "netchaos_capture.pcap")
+
 CHAOS_MODES = (
     "custom",
     "baseline",
@@ -161,7 +165,7 @@ class SimConfig:
     client_port: int = 51422
     server_port: int = 443
     payload_size: int = 1200
-    output_pcap: str = os.path.join("captures", "netchaos_capture.pcap")
+    output_pcap: str = DEFAULT_PCAP
     live_mode: bool = False
     iface: Optional[str] = None
     seed: Optional[int] = None
@@ -575,7 +579,7 @@ def run_simulation(
     num_nodes: int = 6,
     server_action: str = "healthy",
     payload_size: int = 1200,
-    output_pcap: str = os.path.join("captures", "netchaos_capture.pcap"),
+    output_pcap: str = DEFAULT_PCAP,
     live_mode: bool = False,
     iface: Optional[str] = None,
     seed: Optional[int] = None,
@@ -606,7 +610,45 @@ def run_simulation(
     return stats
 
 
+# Reference captures the app, the Replay tab and the Compare tab expect to find.
+SAMPLE_CAPTURES = {
+    "sample_baseline.pcap": {"preset": "Baseline (Healthy Network)", "num_nodes": 8, "seed": 1},
+    "sample_ms_wan_2023.pcap": {"preset": "Preset: 2023 Microsoft Global WAN Outage", "num_nodes": 8, "seed": 2023},
+}
+
+
+def ensure_sample_captures(captures_dir: str = CAPTURES_DIR, force: bool = False) -> List[str]:
+    """Create sample_baseline.pcap and sample_ms_wan_2023.pcap if missing. Returns the files it wrote."""
+    written: List[str] = []
+    for fname, spec in SAMPLE_CAPTURES.items():
+        path = os.path.join(captures_dir, fname)
+        json_path = os.path.splitext(path)[0] + ".json"
+        if not force and os.path.exists(path) and os.path.getsize(path) > 0 and os.path.exists(json_path):
+            continue
+        p = PRESETS[str(spec["preset"])]
+        run_simulation(
+            duration_sec=int(p["duration_sec"]),
+            drop_rate=float(p["drop_rate"]),
+            delay_ms=float(p["delay_ms"]),
+            jitter_ms=float(p["jitter_ms"]),
+            icmp_storm_rate=float(p["icmp_rate"]),
+            pps_rate=int(p["pps_rate"]),
+            mode=str(p["mode"]),
+            fault_start_ratio=float(p["fault_start_ratio"]),
+            fault_end_ratio=float(p["fault_end_ratio"]),
+            num_nodes=int(spec["num_nodes"]),
+            server_action=str(p["server_action"]),
+            output_pcap=path,
+            seed=int(spec["seed"]),
+        )
+        written.append(fname)
+    return written
+
+
 if __name__ == "__main__":
+    wrote = ensure_sample_captures()
+    if wrote:
+        print(f"[NetChaos] Wrote sample captures: {', '.join(wrote)}")
     print("[NetChaos] Running 2023 Microsoft WAN outage preset simulation...")
     results = run_simulation(
         duration_sec=30,
@@ -617,9 +659,9 @@ if __name__ == "__main__":
         mode="ms_wan_2023",
         num_nodes=8,
         server_action="overload",
-        output_pcap=os.path.join("captures", "netchaos_capture.pcap"),
+        output_pcap=DEFAULT_PCAP,
         seed=42,
     )
-    print("[NetChaos] Capture saved to 'captures/netchaos_capture.pcap'. Summary:")
+    print(f"[NetChaos] Capture saved to '{DEFAULT_PCAP}'. Summary:")
     for metric, value in results.items():
         print(f"  - {metric}: {value}")

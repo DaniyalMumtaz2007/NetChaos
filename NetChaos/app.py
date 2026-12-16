@@ -1,4 +1,3 @@
-import json
 import os
 import tempfile
 from typing import Optional
@@ -7,8 +6,8 @@ import matplotlib.pyplot as plt
 import pandas as pd
 import streamlit as st
 
-from packet_analyzer import analyze, inspect_packets, summary
-from traffic_generator import PRESETS, SERVER_ACTION_LABELS, SERVER_ACTIONS, run_simulation
+from packet_analyzer import CAPTURES_DIR, analyze, inspect_packets, load_timeline, summary
+from traffic_generator import PRESETS, SERVER_ACTION_LABELS, SERVER_ACTIONS, ensure_sample_captures, run_simulation
 from ui_components import (
     ACCENT,
     AMBER,
@@ -25,10 +24,6 @@ from ui_components import (
 from wan_game import render_incident_tab, render_prevent_tab, render_replay_tab
 
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CAPTURES_DIR = os.path.join(BASE_DIR, "captures")
-
-
 # ---------------------------------------------------------------------------
 # Capture helpers
 # ---------------------------------------------------------------------------
@@ -42,17 +37,6 @@ def list_captures() -> list:
     ]
     files.sort(key=lambda name: (name != "netchaos_capture.pcap", name != "dummy_outage.pcap", name))
     return files
-
-
-def load_timeline(pcap_path: str) -> Optional[dict]:
-    json_path = os.path.splitext(pcap_path)[0] + ".json"
-    if not os.path.exists(json_path):
-        return None
-    try:
-        with open(json_path, encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return None
 
 
 @st.cache_data(show_spinner=False)
@@ -523,6 +507,7 @@ def render_inspector_section(pcap_path: Optional[str]) -> None:
 def main() -> None:
     st.set_page_config(page_title="NetChaos", layout="wide", initial_sidebar_state="collapsed")
     apply_theme()
+    ensure_sample_captures()
     _init_sim_state()
 
     st.title("NetChaos")

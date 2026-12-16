@@ -28,6 +28,24 @@ import pandas as pd
 from scapy.all import ICMP, IP, TCP, UDP, rdpcap
 
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CAPTURES_DIR = os.path.join(BASE_DIR, "captures")
+
+
+def load_timeline(pcap_path):
+    """Read the .json timeline saved next to a capture (fault window, node count, server action)."""
+    if not pcap_path:
+        return None
+    json_path = os.path.splitext(pcap_path)[0] + ".json"
+    if not os.path.exists(json_path):
+        return None
+    try:
+        with open(json_path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
 def find_client(packets):
     # the client is whoever sent the first SYN (without ACK)
     for p in packets:
@@ -172,24 +190,19 @@ def analyze(pcap_path, bucket_size=1):
     result["jitter_ms"] = pd.to_numeric(result["jitter_ms"]).round(1)
 
     # if the generator saved a timeline json next to the pcap, add the phase
-    json_path = os.path.splitext(pcap_path)[0] + ".json"
-    if os.path.exists(json_path):
-        try:
-            with open(json_path, encoding="utf-8") as f:
-                info = json.load(f)
-            f_start = info.get("fault_start")
-            f_end = info.get("fault_end")
-            phases = []
-            for t in result["time"]:
-                if f_start is None or f_end is None or t < f_start:
-                    phases.append("baseline")
-                elif t < f_end:
-                    phases.append("failure")
-                else:
-                    phases.append("recovery")
-            result["phase"] = phases
-        except Exception:
-            pass
+    info = load_timeline(pcap_path)
+    if info is not None:
+        f_start = info.get("fault_start")
+        f_end = info.get("fault_end")
+        phases = []
+        for t in result["time"]:
+            if f_start is None or f_end is None or t < f_start:
+                phases.append("baseline")
+            elif t < f_end:
+                phases.append("failure")
+            else:
+                phases.append("recovery")
+        result["phase"] = phases
 
     result["diagnosis"] = diagnose(result)
     return result
@@ -348,31 +361,56 @@ def inspect_packets(pcap_path, limit=150, display_filter=None):
         except Exception:
             pass
 
-    # Clean fallback to Scapy packet inspection if pyshark/tshark isn't available
+    # Fallback when tshark/pyshark is missing: Scapy parsing, with the same filters applied in Python
     try:
-        packets = rdpcap(pcap_path, count=limit)
+        packets = rdpcap(pcap_path)
     except Exception:
         return pd.DataFrame(), "none"
     if not packets:
         return pd.DataFrame(), "none"
 
+    wanted = _parse_display_filter(display_filter)
+    client = find_client(packets)
     start = float(packets[0].time)
+    seen_seqs = set()
+    last_ack = None
     rows = []
     for idx, p in enumerate(packets, start=1):
         src = p[IP].src if p.haslayer(IP) else "-"
         dst = p[IP].dst if p.haslayer(IP) else "-"
+        tags = set()
         if p.haslayer(ICMP):
             proto = "ICMP"
             info = f"Type {p[ICMP].type} Code {p[ICMP].code}"
+            tags.add("icmp")
+            if p[ICMP].type == 3:
+                tags.add("icmp3")
+                info += " (Destination Unreachable)"
         elif p.haslayer(TCP):
             proto = "TCP"
-            info = f"{p[TCP].sport} -> {p[TCP].dport} [{p[TCP].flags}] Seq={p[TCP].seq} Ack={p[TCP].ack} Len={len(p[TCP].payload)}"
+            tcp = p[TCP]
+            plen = len(tcp.payload)
+            if src == client and plen > 0:
+                if tcp.seq in seen_seqs:
+                    tags.add("retx")
+                seen_seqs.add(tcp.seq)
+            elif src != client and "A" in tcp.flags and not ({"S", "F"} & set(str(tcp.flags))):
+                if plen == 0 and tcp.ack == last_ack:
+                    tags.add("dupack")
+                last_ack = tcp.ack
+            label = {"retx": "Retransmission", "dupack": "Dup ACK"}
+            tag_str = f" [{', '.join(label[t] for t in sorted(tags))}]" if tags else ""
+            info = f"{tcp.sport} -> {tcp.dport} [{tcp.flags}] Seq={tcp.seq} Ack={tcp.ack} Len={plen}{tag_str}"
         elif p.haslayer(UDP):
             proto = "UDP"
+            tags.add("udp")
             info = f"{p[UDP].sport} -> {p[UDP].dport} Len={len(p[UDP].payload)}"
         else:
             proto = p.lastlayer().name
             info = p.summary()
+
+        if wanted is not None and not (wanted & tags):
+            continue
         rows.append({
             "No": str(idx),
             "Time (s)": f"{float(p.time) - start:.4f}",
@@ -382,11 +420,31 @@ def inspect_packets(pcap_path, limit=150, display_filter=None):
             "Length": str(len(p)),
             "Info": info,
         })
+        if len(rows) >= limit:
+            break
     return pd.DataFrame(rows), "scapy"
 
 
+# Wireshark display-filter terms the app uses, mapped to the tags the Scapy fallback computes
+_FILTER_TAGS = {
+    "icmp": "icmp",
+    "icmp.type == 3": "icmp3",
+    "tcp.analysis.retransmission": "retx",
+    "tcp.analysis.duplicate_ack": "dupack",
+    "udp": "udp",
+}
+
+
+def _parse_display_filter(display_filter):
+    """Turn 'a || b || c' into a set of tags, or None for 'no filter'."""
+    if not display_filter:
+        return None
+    tags = {_FILTER_TAGS[t.strip()] for t in display_filter.split("||") if t.strip() in _FILTER_TAGS}
+    return tags or None
+
+
 if __name__ == "__main__":
-    path = sys.argv[1] if len(sys.argv) > 1 else "captures/dummy_outage.pcap"
+    path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(CAPTURES_DIR, "dummy_outage.pcap")
     df = analyze(path)
     pd.set_option("display.width", 140)
     print(df.to_string(index=False))

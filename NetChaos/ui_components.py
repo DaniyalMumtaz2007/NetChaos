@@ -72,6 +72,14 @@ NODE_COORDS = [
 ]
 
 
+def _embed_html(html: str, height: int) -> None:
+    """Embed a self-contained HTML page. st.iframe on new Streamlit, components.html on older ones."""
+    if hasattr(st, "iframe"):
+        st.iframe(html, height=height)
+    else:
+        components.html(html, height=height)
+
+
 def _clean_records(df: pd.DataFrame) -> list:
     """Convert DataFrame rows into JSON-safe dicts (NaN -> None)."""
     rows = []
@@ -462,7 +470,7 @@ def render_wan_map_simulator(
             "affected_nodes": affected_nodes,
         }
     )
-    components.html(_fill(_MAP_TEMPLATE, payload_json), height=510)
+    _embed_html(_fill(_MAP_TEMPLATE, payload_json), height=510)
 
 
 # ---------------------------------------------------------------------------
@@ -715,4 +723,4 @@ def render_interactive_charts(bucket_df: pd.DataFrame, timeline: Optional[dict])
     f_start = timeline.get("fault_start") if timeline else None
     f_end = timeline.get("fault_end") if timeline else None
     payload_json = json.dumps({"rows": records, "fault_start": f_start, "fault_end": f_end})
-    components.html(_fill(_CHARTS_TEMPLATE, payload_json), height=655)
+    _embed_html(_fill(_CHARTS_TEMPLATE, payload_json), height=655)

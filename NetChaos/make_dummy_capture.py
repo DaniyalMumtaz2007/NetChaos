@@ -2,7 +2,7 @@
 # Ahmad Dayoub (Abo Qais) - CMS 578049 - Section C
 # NetChaos - Member 2
 #
-# This makes a FAKE capture file so I can test traffic_analyzer.py
+# This makes a FAKE capture file so I can test packet_analyzer.py
 # before Shaheer's real traffic_generator.py is ready.
 # It doesn't send anything on the network, it just builds the packets
 # with Scapy and gives them timestamps, like Wireshark would record them
@@ -39,6 +39,7 @@ ICMP_CHANCE = 0.3       # 30% of dropped packets get an ICMP error back
 
 MAC_C = "02:00:00:00:00:01"
 MAC_S = "02:00:00:00:00:02"
+MAC_R = "02:00:00:00:00:fe"   # router
 
 
 def send_rate(t):
@@ -131,7 +132,7 @@ def main():
     # 4) ICMP destination unreachable from the router
     for s in icmp_list:
         inner = IP(src=CLIENT, dst=SERVER) / TCP(sport=CPORT, dport=SPORT, flags="PA", seq=s["seq"], ack=1)
-        p = Ether(src=MAC_S, dst=MAC_C) / IP(src=ROUTER, dst=CLIENT) / ICMP(type=3, code=1) / inner
+        p = Ether(src=MAC_R, dst=MAC_C) / IP(src=ROUTER, dst=CLIENT) / ICMP(type=3, code=1) / inner
         out.append((s["time"] + 0.005, p))
 
     # FIN at the end
@@ -145,8 +146,9 @@ def main():
         p.time = 1765600000.0 + tm   # just some fixed start time
         pkts.append(p)
 
-    os.makedirs("captures", exist_ok=True)
-    wrpcap("captures/dummy_outage.pcap", pkts)
+    out_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "captures")
+    os.makedirs(out_dir, exist_ok=True)
+    wrpcap(os.path.join(out_dir, "dummy_outage.pcap"), pkts)
 
     # timeline file so the analyzer knows when the outage was
     info = {
@@ -156,10 +158,10 @@ def main():
         "delay_ms": EXTRA_DELAY * 1000,
         "jitter_ms": JITTER * 1000,
     }
-    with open("captures/dummy_outage.json", "w") as f:
+    with open(os.path.join(out_dir, "dummy_outage.json"), "w") as f:
         json.dump(info, f, indent=2)
 
-    print("wrote captures/dummy_outage.pcap with", len(pkts), "packets")
+    print("wrote", os.path.join(out_dir, "dummy_outage.pcap"), "with", len(pkts), "packets")
     print("lost packets:", len(lost), " icmp errors:", len(icmp_list))
 
 
