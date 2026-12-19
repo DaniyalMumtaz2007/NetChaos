@@ -8,6 +8,6 @@
   "jitter_ms": 90.0,
   "icmp_rate": 0.44,
   "pps_rate": 40,
-  "num_nodes": 10,
+  "num_nodes": 8,
   "server_action": "overload"
 }
